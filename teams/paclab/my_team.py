@@ -8,10 +8,18 @@
 # Core safety idea (attacker): T(x) = earliest time any dangerous enemy ghost can stand on x.
 # L(x) = latest time we may stand on x and still reach home (or a capsule) strictly ahead of every ghost.
 # Moving only to cells with arrival time <= L keeps an escape route by induction.
+#
+# Layer 4 (RolloutAgent): rollout policy improvement on top of layers 1-3 (Bertsekas, rollout algorithms;
+# Tesauro & Galperin 1996). For each legal move all four agents are simulated with the layer 1-3 policy
+# (enemies by a shadow copy of it) for as many plies as the time budget allows; the layer 1-3 move is
+# replaced only when another move ends clearly better (score and carried food). Each enemy is simulated by
+# the model (shadow final or a learned move model adapted to that enemy) that predicted its recent moves best.
 import collections
 import heapq
+import math
 import os
 import random
+import time
 
 from contest.capture_agents import CaptureAgent
 from contest.game import Directions
@@ -50,10 +58,11 @@ STEPS = ((0, 1, Directions.NORTH), (0, -1, Directions.SOUTH),
          (1, 0, Directions.EAST), (-1, 0, Directions.WEST))
 
 
-def create_team(first_index, second_index, is_red, first='PacLabAgent', second='PacLabAgent',
+def create_team(first_index, second_index, is_red, first='RolloutAgent', second='RolloutAgent',
                 num_training=0):
     team = Team()
-    return [PacLabAgent(first_index, team), PacLabAgent(second_index, team)]
+    team.ro = dict(agents={}, opp=None, opp_agents={}, pending=[])
+    return [RolloutAgent(first_index, team), RolloutAgent(second_index, team)]
 
 
 # ---------------------------------------------------------------- layer 1: maze
@@ -662,3 +671,318 @@ class PacLabAgent(CaptureAgent):
                 f.write(f"{1200 - state.data.timeleft} {self.index} {role} {label} {s['me']} {target} {action} "
                         f"g{ghosts} c{s['my_state'].num_carrying}\n")
         return action
+
+
+
+# ---------------------------------------------------------------- learned enemy move model
+# Conditional logit over the legal moves, P(a) ~ exp(w . phi(s, a)); phi = distance changes to food, home,
+# invaders, ghosts, capsules, the other team and the teammate, gated by the mover's situation (pacman,
+# cargo, scared, threatened, score, time). Trained on 2.3M moves of 6,135 recorded games of this year's
+# tournament runs; in game the weights adapt to each enemy agent after each of its moves (SGD, EF_LR).
+# Offline on our 96 tournament games: 82.6% of enemy moves predicted (the final as a model: 59.5%).
+
+EF_DIRS = {'North': (0, 1), 'South': (0, -1), 'East': (1, 0), 'West': (-1, 0), 'Stop': (0, 0)}
+EF_REV = {'North': 'South', 'South': 'North', 'East': 'West', 'West': 'East', 'Stop': 'Stop'}
+EF_CTX = ('pac', 'c0', 'c1', 'c2', 'scared', 'inv', 'thr', 'ahead', 'behind', 'late')
+EF_RAW = ('dF', 'dH', 'dI', 'dG', 'dC', 'dA', 'dM', 'eat', 'stop', 'rev', 'own', 'adj', 'kill')
+# (raw signal, context conditions that must all hold); empty tuple = always
+EF_CROSS = [
+    ('dF', ('npac',)), ('dF', ('pac', 'c0')), ('dF', ('pac', 'c1')), ('dF', ('pac', 'c2')), ('dF', ('thr',)),
+    ('dF', ('behind', 'late')),
+    ('dH', ('pac', 'c0')), ('dH', ('pac', 'c1')), ('dH', ('pac', 'c2')), ('dH', ('thr',)), ('dH', ('ahead', 'late')),
+    ('dI', ('npac', 'nscared')), ('dI', ('scared',)), ('dI', ('pac',)),
+    ('dG', ('pac',)), ('dG', ('npac',)),
+    ('dC', ('pac',)), ('dC', ('thr',)),
+    ('dA', ('npac', 'ninv')), ('dA', ('npac', 'inv')),
+    ('dM', ()),
+    ('eat', ('nc2',)), ('eat', ('c2',)),
+    ('stop', ()), ('stop', ('inv',)), ('rev', ()),
+    ('own', ('npac',)), ('own', ('pac',)), ('own', ('inv',)),
+    ('adj', ()), ('kill', ()),
+]
+EF_NF = len(EF_CROSS)
+
+
+class Feat:
+    def __init__(self, walls, maze):
+        W, H = walls.width, walls.height
+        self.W = W
+        cells = maze.cells
+        self.adj = maze.adj
+        self.dist = maze.dist
+        mid = W // 2
+        red_border = [c for c in cells if c[0] == mid - 1]
+        blue_border = [c for c in cells if c[0] == mid]
+        self.home = {True: self._bfs(red_border), False: self._bfs(blue_border)}
+
+    def _bfs(self, starts):
+        d = {s: 0 for s in starts}
+        q = collections.deque(starts)
+        while q:
+            p = q.popleft()
+            for n in self.adj[p]:
+                if n not in d:
+                    d[n] = d[p] + 1
+                    q.append(n)
+        return d
+
+    def near(self, p, targets):
+        if not targets:
+            return None
+        dp = self.dist[p]
+        return min(dp.get(t, INF) for t in targets)
+
+    def raw(self, s, j):
+        red = s.is_on_red_team(j)
+        me = s.get_agent_state(j)
+        pos = tuple(int(v + 0.5) for v in s.get_agent_position(j))
+        mate = [i for i in range(4) if i != j and s.is_on_red_team(i) == red][0]
+        opps = [i for i in range(4) if s.is_on_red_team(i) != red]
+        op = {i: tuple(int(v + 0.5) for v in s.get_agent_position(i)) for i in opps}
+        ost = {i: s.get_agent_state(i) for i in opps}
+        food = (s.get_blue_food() if red else s.get_red_food()).as_list()
+        caps = s.get_blue_capsules() if red else s.get_red_capsules()
+        invaders = [op[i] for i in opps if ost[i].is_pacman]
+        ghosts = [op[i] for i in opps if not ost[i].is_pacman and ost[i].scared_timer == 0]
+        mpos = tuple(int(v + 0.5) for v in s.get_agent_position(mate))
+        mid = self.W // 2
+        sc = s.data.score * (1 if red else -1)
+        c = me.num_carrying
+        dg = self.near(pos, ghosts)
+        ctx = dict(pac=me.is_pacman, c0=c == 0, c1=1 <= c <= 4, c2=c >= 5, scared=me.scared_timer > 0,
+                   inv=bool(invaders), thr=me.is_pacman and dg is not None and dg <= 5, ahead=sc > 0,
+                   behind=sc < 0, late=s.data.timeleft < 300)
+        hd = self.home[red]
+        base = dict(dF=self.near(pos, food), dH=hd.get(pos, INF), dI=self.near(pos, invaders), dG=dg,
+                    dC=self.near(pos, caps), dA=self.near(pos, list(op.values())), dM=self.dist[pos].get(mpos, INF))
+        fs = set(food)
+        rev = EF_REV.get(me.configuration.direction)
+        out = []
+        for a in s.get_legal_actions(j):
+            dx, dy = EF_DIRS[a]
+            p = (pos[0] + dx, pos[1] + dy)
+            nv = dict(dF=self.near(p, food), dH=hd.get(p, INF), dI=self.near(p, invaders), dG=self.near(p, ghosts),
+                      dC=self.near(p, caps), dA=self.near(p, list(op.values())), dM=self.dist[p].get(mpos, INF))
+            r = {}
+            for k in ('dF', 'dH', 'dI', 'dG', 'dC', 'dA', 'dM'):
+                b, n = base[k], nv[k]
+                r[k] = 0 if b is None or n is None else (n > b) - (n < b)
+            own = (p[0] < mid) == red
+            r['eat'] = p in fs
+            r['stop'] = a == 'Stop'
+            r['rev'] = a == rev and a != 'Stop'
+            r['own'] = own
+            r['adj'] = (not own) and any(self.dist[p].get(g, INF) <= 1 for g in ghosts)
+            r['kill'] = (not me.is_pacman) and me.scared_timer == 0 and p in invaders
+            out.append((a, tuple(int(r[k]) for k in EF_RAW)))
+        return tuple(int(ctx[k]) for k in EF_CTX), out
+
+
+def cross(ctx, raw):
+    c = dict(zip(EF_CTX, ctx))
+    c.update(npac=not c['pac'], nscared=not c['scared'], ninv=not c['inv'], nc2=not c['c2'])
+    r = dict(zip(EF_RAW, raw))
+    return [r[k] if all(c[q] for q in cond) else 0 for k, cond in EF_CROSS]
+
+
+
+EF_W0 = [-0.4568, -1.2385, -0.9699, -0.655, 1.0125, 0.1021, -0.0501, -0.566, -0.9335, 0.2616, -0.1503, -0.4733, 0.057, -0.1098, 0.5076, 0.1662, -0.1623, 0.0328, -0.6544, -0.3481, 0.0391, 0.3358, 1.4487, -1.1795, -0.6599, -0.5179, 2.2597, 1.8805, -1.0299, -3.3406, 0.0825]
+EF_LR = 0.2
+
+
+# ---------------------------------------------------------------- layer 4: rollout policy improvement
+
+ROLLOUT = dict(depth=200, min_depth=20, margin=1.5, carry_w=0.5, win_bonus=50.0, budget=0.5, gamma=0.9)
+TEAM_DICTS = ('roles', 'targets', 'labels', 'stage', 'hunt', 'frozen', 'last_seen', 'stuck', 'standoff')
+TEAM_VALUES = ('helping', 'defender', 'ply_key')
+# Enemy models for the rollout: the shadow final (FIN) and the learned move model (FEATO, adapted per enemy
+# agent); per enemy agent the one that predicted its recent moves best plays it in the simulation.
+MODELS = ('FIN', 'FEATO')
+GATE_D = 6      # rollout only when a fight is this close (maze steps)
+MOVE = {a: (dx, dy) for dx, dy, a in STEPS}
+MOVE[Directions.STOP] = (0, 0)
+
+
+def save_memory(team, agents):
+    """Copy of everything layers 1-3 remember between moves (team facts and per-agent counters)."""
+    return ({k: dict(getattr(team, k)) for k in TEAM_DICTS}, {k: getattr(team, k) for k in TEAM_VALUES},
+            [(a, a.returned_seen, getattr(a, 'current_pos', None)) for a in agents])
+
+
+def load_memory(team, snap):
+    dicts, values, agents = snap
+    for k, v in dicts.items():
+        setattr(team, k, dict(v))
+    for k, v in values.items():
+        setattr(team, k, v)
+    for a, rs, cp in agents:
+        a.returned_seen = rs
+        a.current_pos = cp
+
+
+class EnemyModel:
+    """The learned enemy move model (conditional logit over the legal moves), one weight vector per enemy agent,
+    adapted in game after each of its moves."""
+
+    def __init__(self, walls, maze, enemies):
+        self.feat = Feat(walls, maze)
+        self.w = {j: list(EF_W0) for j in enemies}
+
+    def _scores(self, s, j):
+        ctx, acts = self.feat.raw(s, j)
+        xs = [cross(ctx, raw) for _, raw in acts]
+        w = self.w[j]
+        return [a for a, _ in acts], xs, [sum(wi * xi for wi, xi in zip(w, x)) for x in xs]
+
+    def learn(self, s, j, actual_cell):
+        """One SGD step on the enemy's observed move (the move whose next cell is actual_cell)."""
+        names, xs, z = self._scores(s, j)
+        pos = nearest_point(s.get_agent_position(j))
+        k = [i for i, a in enumerate(names) if (pos[0] + MOVE[a][0], pos[1] + MOVE[a][1]) == actual_cell]
+        if len(k) != 1:
+            return
+        mz = max(z)
+        e = [math.exp(v - mz) for v in z]
+        t = sum(e)
+        p = [v / t for v in e]
+        p[k[0]] -= 1
+        self.w[j] = [wi - EF_LR * sum(pk * x[f] for pk, x in zip(p, xs)) for f, wi in enumerate(self.w[j])]
+
+    def predict(self, s, j):
+        """The moves with the highest score (the first one is played in the rollout)."""
+        names, _, z = self._scores(s, j)
+        m = max(z)
+        return [a for a, v in zip(names, z) if v >= m - 1e-9]
+
+
+class RolloutAgent(PacLabAgent):
+
+    def register_initial_state(self, state):
+        PacLabAgent.register_initial_state(self, state)
+        ro = self.team.ro
+        ro['agents'][self.index] = self
+        if ro['opp'] is None:
+            # Shadow enemy team: layers 1-3 playing the enemy side, kept in step with the real game.
+            ro['opp'] = Team()
+            for j in self.get_opponents(state):
+                a = PacLabAgent(j, ro['opp'])
+                a.register_initial_state(state)
+                ro['opp_agents'][j] = a
+            ro['models'] = EnemyModel(state.get_walls(), self.maze, sorted(ro['opp_agents']))
+            ro['score'] = {j: dict.fromkeys(MODELS, 0.0) for j in ro['opp_agents']}
+            if not self.red:
+                ro['pending'].append((0, state))     # red agent 0 moves first, from the initial state
+
+    def _sync(self, state):
+        """Let the shadow enemies see the states they moved from since our last move (keeps their memory current)
+        and score every enemy model on the move the enemy actually made (the shared pending list means `state`
+        is the state right after that move)."""
+        ro = self.team.ro
+        for j, sj in ro['pending']:
+            pred = {'FIN': [PacLabAgent.choose_action(ro['opp_agents'][j], sj)]}
+            try:
+                pred['FEATO'] = ro['models'].predict(sj, j)
+                p0 = nearest_point(sj.get_agent_position(j))
+                actual = nearest_point(state.get_agent_position(j))
+                sc = ro['score'][j]
+                for m in MODELS:
+                    cells = [(p0[0] + MOVE[a][0], p0[1] + MOVE[a][1]) for a in pred[m]]
+                    hit = cells.count(actual) / len(cells) if cells else 0.0
+                    sc[m] = ROLLOUT['gamma'] * sc[m] + hit
+                ro['models'].learn(sj, j, actual)
+            except Exception:
+                if os.environ.get('PACLAB_STRICT'):
+                    raise
+        ro['pending'] = []
+
+    def _critical(self, state):
+        """A fight is near: we are a pacman with a ready enemy ghost within GATE_D, or a ghost of ours (or we)
+        at home with an enemy invader within GATE_D. Elsewhere the layer 1-3 move stands."""
+        me = state.get_agent_state(self.index)
+        pos = nearest_point(state.get_agent_position(self.index))
+        d = self.maze.d
+        for j in self.team.ro['opp_agents']:
+            e = state.get_agent_state(j)
+            q = nearest_point(state.get_agent_position(j))
+            if me.is_pacman and not e.is_pacman and e.scared_timer == 0 and d(pos, q) <= GATE_D:
+                return True
+            if not me.is_pacman and e.is_pacman and d(pos, q) <= GATE_D:
+                return True
+        return False
+
+    def _selected(self, j):
+        sc = self.team.ro['score'][j]
+        return max(MODELS, key=lambda m: (sc[m], m == 'FIN'))
+
+    def _value(self, s):
+        A = s.data.agent_states
+        mine = sum(A[j].num_carrying for j in range(4) if j % 2 == self.index % 2)
+        theirs = sum(A[j].num_carrying for j in range(4) if j % 2 != self.index % 2)
+        sc = (1 if self.red else -1) * s.data.score
+        v = sc + ROLLOUT['carry_w'] * (mine - theirs)
+        if s.is_over() or s.data.timeleft <= 0:
+            v += ROLLOUT['win_bonus'] * ((sc > 0) - (sc < 0))
+        return v
+
+    def _rollouts(self, state, legal, t0):
+        """Value of every legal move; all moves advance one ply at a time, each with its own copy of both teams'
+        memory, so when the budget runs out they are compared at the same depth. None if too shallow.
+        Each enemy is played by its currently selected model (the shadow final or the learned model)."""
+        ro = self.team.ro
+        ours, opp = ro['agents'], ro['opp_agents']
+        sel = {j: self._selected(j) for j in opp}
+        teams = [self.team, ro['opp']]
+        snap = [save_memory(self.team, ours.values()), save_memory(ro['opp'], opp.values())]
+        S = [state.generate_successor(self.index, a) for a in legal]
+        mem = [list(snap) for _ in legal]
+        depth = 0
+        try:
+            for ply in range(1, ROLLOUT['depth'] + 1):
+                live = [k for k in range(len(S)) if not (S[k].is_over() or S[k].data.timeleft <= 0)]
+                if not live or time.time() - t0 > ROLLOUT['budget']:
+                    break
+                j = (self.index + ply) % 4
+                if j in ours or sel[j] == 'FIN':
+                    side = 0 if j in ours else 1
+                    agent = ours[j] if side == 0 else opp[j]
+                    for k in live:
+                        load_memory(teams[side], mem[k][side])
+                        S[k] = S[k].generate_successor(j, PacLabAgent.choose_action(agent, S[k]))
+                        mem[k][side] = save_memory(teams[side], (ours if side == 0 else opp).values())
+                else:
+                    for k in live:
+                        S[k] = S[k].generate_successor(j, ro['models'].predict(S[k], j)[0])
+                depth = ply
+        finally:
+            load_memory(self.team, snap[0])
+            load_memory(ro['opp'], snap[1])
+        if depth < ROLLOUT['min_depth'] and any(not (s.is_over() or s.data.timeleft <= 0) for s in S):
+            return None
+        return [self._value(s) for s in S]
+
+    def choose_action(self, state):
+        t0 = time.time()
+        ro = self.team.ro
+        try:
+            self._sync(state)
+        except Exception:
+            if os.environ.get('PACLAB_STRICT'):
+                raise
+            ro['pending'] = []
+        act = PacLabAgent.choose_action(self, state)
+        out = act
+        try:
+            legal = state.get_legal_actions(self.index)
+            if len(legal) > 1 and self._critical(state):
+                vals = self._rollouts(state, legal, t0)
+                if vals is not None:
+                    best = max(range(len(legal)), key=lambda k: vals[k])
+                    if legal[best] != act and vals[best] - vals[legal.index(act)] > ROLLOUT['margin']:
+                        out = legal[best]
+            ro['pending'].append(((self.index + 1) % 4, state.generate_successor(self.index, out)))
+        except Exception:
+            if os.environ.get('PACLAB_STRICT'):
+                raise
+            out = act
+            ro['pending'] = []
+        return out
