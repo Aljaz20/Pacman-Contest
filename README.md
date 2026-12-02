@@ -1,22 +1,35 @@
 # PacLab - Pacman Capture the Flag agent
 
-Team PacLab's agent for the Autonomous Systems (UPF) Pacman contest. Team members are in `TEAM.md`;
-how we work on the repo is in `CONTRIBUTING.md`.
+Team PacLab's agent for the EUTOPIA Pacman Capture the Flag contest, developed for Autonomous Systems
+(EMAI 2026-27) at Universitat Pompeu Fabra. Team members are in `TEAM.md`; how we work on the repo is in
+`CONTRIBUTING.md`.
+
+**Technical report:** [`report/report.pdf`](report/report.pdf) (LaTeX source in `report/report.tex`).
 
 ## The submission
 `my_team.py` in the repository root is the submission. The same agent is also in `teams/paclab/my_team.py`,
-so it can play against the other teams under one name.
+so it can play against the other teams under one name. It uses only the Python standard library and the
+course engine.
 
-The agent has three layers. The maze layer precomputes all maze distances and the border. The attacker
+The agent has four layers. The maze layer precomputes all maze distances and the border. The attacker
 keeps an escape route: for every cell it knows the earliest move an enemy ghost can stand there and the latest
 move it may stand there and still reach home (or a capsule) ahead of every ghost, and it only moves inside
 that limit. After a long wait at the border (a standoff that would end 0:0), it assumes enemy ghosts react only
 once it comes within their sight, until it is home again with nothing. The defender shrinks the region an invader can reach and shadows the border when nobody invades.
 The team layer assigns the roles from the score, the time left, the invaders and the food carried.
 
+The fourth layer (selective rollouts) acts only near a fight: when our Pacman is within six maze steps of an
+active enemy ghost, or our ghost within six steps of an invader. It simulates every legal move for all four
+agents within a 0.5 s budget and replaces the move of the first three layers only when another move is
+clearly better. Enemies are simulated by whichever of two models predicted their recent moves better: a
+copy of our own policy, or a conditional-logit move model trained offline on recorded tournament games
+and adapted during the game after every observed enemy move. The agent reads the full game state (exact
+enemy positions), which the instructor allowed for this edition.
+
 ## Setting up
 1. `git clone https://github.com/Aljaz20/Pacman-Contest.git` and `cd Pacman-Contest`
-2. `git submodule update --init --remote` (pulls the course engine into `pacman-contest/`)
+2. `git submodule update --init` (pulls the course engine into `pacman-contest/` at the revision we tested;
+   the course instructions add `--remote` to take the newest engine)
 3. `python3.8 -m venv venv` and `source venv/bin/activate`
 4. `cd pacman-contest && pip install -r requirements.txt && pip install -e . && cd ..`
 
@@ -34,7 +47,8 @@ python capture.py -r ../../../teams/l2/my_team.py -b ../../../my_team.py -l RAND
 Every folder in `teams/` is a complete two-agent team that `capture.py` can load. Rank and points per game
 (win 3, draw 1) are from our final round robin of 20 teams (see Results).
 
-**`paclab`** (rank 1, 2.29) - our final agent, identical to the root `my_team.py` (described above).
+**`paclab`** - our submitted agent, identical to the root `my_team.py` (described above). Its first three
+layers, without rollouts, took part in the round robin (rank 1, 2.29).
 
 **Our earlier agents** (`astar` ... `hybrid_particle`). Before `paclab` we built a family of agents that share one
 core and differ in how they pick a move. For each family the folder holds the version that did best in our tests,
@@ -67,10 +81,27 @@ we used only as an opponent; not our code.
 `template` (the course baseline, rank 19 with 0.25), a starting point for a new team.
 
 ## Results
-In our final round robin (20 teams, 34 maps, both colours, 12,920 games, no errors or time warnings) the final
-agent ranked 1st with 2.29 points per game (win 3, draw 1). `experiments/tournament.html` has the standings and
-head-to-head tables; `experiments/report.html` shows each step of development, what helped and what did not.
+Points per game count a win as 3 and a draw as 1. Details and every comparison are in the report.
+
+| Evaluation | Version | Result |
+| --- | --- | --- |
+| Our round robin: 20 teams, 34 maps, both colours, 12,920 games | first three layers | 1st, 2.29 points per game, no errors or time warnings |
+| Official test tournament, 25 November 2026 (49 teams) | first three layers | 75 wins, 7 draws, 14 losses: 8th by total points, 6th by points per game (2.42) |
+| Paired against the first three layers, 48 opponents shaped like the 25 November field, 276 pairs | submitted agent | +0.065 ± 0.057 points per game |
+| Paired against the first three layers, ten neural-network imitations of the strongest teams, two sets of six maps (120 pairs each) | submitted agent | +0.383 ± 0.133 on the first set, +0.033 ± 0.138 on the repeat |
+
+`experiments/tournament.html` has the round-robin standings and head-to-head tables; `experiments/report.html`
+shows each step of the base policy's development, what helped and what did not.
 
 ## Experiments
 `experiments/` holds the tools we used to measure changes (match runner, paired comparisons, tournament,
-reports), the log of every experiment (`LOG.md`) and the findings. See `CONTRIBUTING.md` for how to run them.
+reports), the log of every experiment (`LOG.md`, kept and rejected) and the findings. See `CONTRIBUTING.md`
+for how to run them.
+
+## Use of generative AI
+We used generative AI to assist with writing code. We designed the agent, selected and adapted the
+algorithms, and reviewed and tested the resulting implementation.
+
+## Framework
+The contest engine is the EUTOPIA adaptation of the [UC Berkeley CS188](https://ai.berkeley.edu/) Pacman
+projects. `teams/l2` is an external reference team that we used only as an opponent.

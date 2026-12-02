@@ -1,0 +1,781 @@
+\documentclass[10pt,a4paper,twocolumn]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern,microtype}
+\usepackage[margin=18mm]{geometry}
+\usepackage{amsmath,amssymb,booktabs,caption,fancyhdr,balance}
+\usepackage[round,authoryear]{natbib}
+\usepackage{tikz}
+\usepackage[unicode,hidelinks]{hyperref}
+\urlstyle{same}
+
+\setlength{\columnsep}{15pt}
+\setlength{\parindent}{1em}
+\setlength{\parskip}{2pt}
+\setlength{\headheight}{12pt}
+\setlength{\abovecaptionskip}{5pt}
+\captionsetup{font=small,labelfont=bf}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Pacman Capture the Flag}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\raggedbottom
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\thepage}\renewcommand{\headrulewidth}{0pt}}
+\hypersetup{
+  pdftitle={Team Coordination and Selective Rollouts in Pacman Capture the Flag},
+  pdfauthor={Aljaž Sovič and David Wünsch},
+  pdfsubject={Autonomous Systems, EMAI 2026--27}
+}
+
+\title{Team Coordination and Selective Rollouts\\in Pacman Capture the Flag}
+\author{Aljaž Sovič \qquad David Wünsch\\[4pt]
+        \normalsize Universitat Pompeu Fabra}
+\date{}
+
+\begin{document}
+\twocolumn[
+\begin{@twocolumnfalse}
+\maketitle
+\begin{abstract}
+Pacman Capture the Flag requires two agents to collect food, return it and
+defend their own territory under a per-action time limit. We implement
+PacLab, a team policy that estimates when opposing ghosts can intercept a route,
+plans backward from escape targets and allocates attacking and defensive
+roles jointly. Our submitted agent adds a selective rollout layer that
+simulates alternative actions near contact and adapts an opponent model
+during play. An earlier version of the base policy placed first among
+20 teams in a local round robin. A pre-rollout version placed eighth by
+total points (sixth by points per game) among 49 teams in the official
+test, with 75 wins, seven draws and 14 losses. Against ten prepared
+neural-network opponents, rollouts gained 0.383 points per game (standard
+error 0.133) in a first set of 120 paired comparisons, but only 0.033
+(standard error 0.138) when repeated on six other layouts. Across 48
+opponents and three layouts, the gain was 0.065 (standard error 0.057)
+over 276 complete pairs. The median cumulative agent time per match
+rose from 0.51 to 23.29 seconds using the slower agent on each team. The
+experiments show where selective search helped and quantify its computational
+cost.
+\end{abstract}
+\vspace{1.1em}
+\end{@twocolumnfalse}
+]
+
+\section{Introduction and related work}
+
+In a raid, collecting another pellet and returning the pellets already
+carried can favour different routes. A short path to food can take an
+attacker through an exit the opponent reaches first. On defence, moving
+towards the invader can leave its route home open. These decisions also
+depend on the teammate, since defending with both agents gives up an
+opportunity to score on the other side. The Capture the Flag environment
+described by \citet{denero2010} brings these trade-offs together in
+a four-agent maze game.
+
+We address two questions. First, which changes to escape planning,
+defence and role allocation improve match outcomes under the same test
+conditions? Second, when does simulating alternatives improve a strong
+base policy enough to justify the extra computation? We use matched
+comparisons between versions of the same policy for these questions.
+Results from a local round robin and an official test give additional
+measurements on different sets of opponents.
+
+Early prototypes combined goal selection with A*, adversarial search,
+local value iteration, Monte Carlo tree search and learned action
+scores. UCT uses sampling and bandit selection to concentrate search on
+promising parts of a tree \citep{kocsis2006}. Our later simulations
+follow the approach of rollout policy improvement, which estimates
+the consequences of an initial action by continuing under a base
+policy \citep{bertsekas1997,tesauro1996}. In this game the continuation
+also depends on an opponent model. We compare that model's ability to
+predict a move with the effect of using it to choose actions in
+a match.
+
+The contribution is an implementation of the team policy and a
+controlled evaluation of its variants. We include rejected changes
+because some improvements on development layouts disappeared in
+subsequent tests. The evaluation reports effect sizes and test coverage
+together, following the general recommendation to make uncertainty
+and variation across tasks visible \citep{agarwal2021}.
+
+\section{Game and policy formulation}
+\label{sec:policy}
+
+We use the Capture the Flag variant with two agents on each side.
+Each agent is a ghost at home and a Pacman while across the border.
+Pellets removed by a Pacman increase its carried food. They increase
+the team's score when the agent returns home. Capture drops the
+carried food and resets the agent to its starting cell. A capsule
+temporarily makes opposing ghosts vulnerable. A game ends when one
+team banks all but two of the opposing pellets or the 1,200-action
+limit expires.
+
+At each turn the policy receives the state of the maze, the score,
+the remaining time, food and capsules, and the positions and states
+of the four agents. The instructor permitted full-state observations
+for this edition. The base policy and rollout extension both use exact
+opponent positions. The engine allows 15 seconds for initialisation.
+An action over one second incurs a warning. A third warning or a
+single move over three seconds forfeits the match.
+
+\subsection{Maze distances and escape times}
+\label{sec:escape}
+
+Let \(G=(V,E)\) be the graph of walkable cells and cardinal moves. At
+initialisation we run breadth-first search from each walkable cell and
+store distances, the boundary crossings and the distance to the
+home side. A second table gives distances within the subgraph induced
+by home cells. This table is used for defensive movement and for
+approaching a crossing without leaving home. The two agents share the
+graph and its distance tables.
+
+For an enemy-side cell \(x\), we estimate the earliest arrival time
+of a dangerous ghost as
+\begin{equation}
+T(x) = \min_j \max\{d_G(p_j,x)+\delta_j,\, s_j\},
+\label{eq:threat}
+\end{equation}
+where \(p_j\) is the position of opponent \(j\), \(s_j\) is its
+remaining scared time, and \(\delta_j\) represents a delay before
+pursuit. An opponent invading our half receives a delay because an
+immediate return would interrupt its raid. During a sustained border
+standoff we can also delay the assumed reaction until an opponent
+would see the attacker, capped at ten moves. These are behavioural
+assumptions of the arrival model. A ghost that returns or reacts
+earlier can close an otherwise admissible escape.
+
+The escape field \(L(x)\) gives the latest time at which the attacker
+may reach \(x\) while preserving a route to safety under
+Equation~\ref{eq:threat}. We seed the enemy-side cells adjacent to
+home, and cells containing a capsule, with \(T(x)-1\). Given a
+neighbour \(y\) on an escape route, the route through \(y\) offers
+the bound
+\begin{equation}
+L(x) \gets \max\bigl\{L(x),\min[T(x)-1,L(y)-1]\bigr\}.
+\label{eq:escape}
+\end{equation}
+We propagate the bounds with a max-priority queue. The two terms in
+the minimum enforce arrival before a ghost at \(x\) and leave one
+move to reach \(y\). A forward breadth-first search from the
+attacker then permits enemy-side cells only when their arrival
+times meet the stored bounds. Figure~\ref{fig:escape} shows a case
+from the field tests.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=4.4mm,y=4.4mm,line width=.28pt]
+  \fill[black!76] (0,0) rectangle (12,7);
+  \fill[white] (1,1) rectangle (11,6);
+  \foreach \x/\y in {6/5,6/4,8/4,9/4,6/2,7/2,8/2,9/2,6/1,7/1,8/1,9/1}
+    \fill[black!76] (\x,\y) rectangle ++(1,1);
+  \draw[black!23,step=1] (1,1) grid (11,6);
+  \draw[black!65,densely dashed,line width=.6pt] (6,0) -- (6,7);
+  \draw[black!75,rounded corners=.5pt] (6.11,3.11) rectangle (6.89,3.89);
+  \draw[black,line width=.7pt] (10.11,5.11) rectangle (10.89,5.89);
+  \node[font=\scriptsize\bfseries] at (1.5,5.5) {A};
+  \node[font=\scriptsize] at (1.5,4.5) {B};
+  \node[font=\scriptsize] at (10.5,2.5) {G};
+  \node[font=\scriptsize] at (10.5,1.5) {G};
+  \node[font=\scriptsize\bfseries] at (10.5,5.5) {P};
+  \node[font=\scriptsize] at (6.5,3.5) {E};
+  \node[font=\scriptsize] at (3.3,-.48) {Home};
+  \node[font=\scriptsize] at (8.75,-.48) {Opponent};
+\end{tikzpicture}
+\caption{Escape-field test position. At entry E the computed bound is
+\(L=4\), but A needs seven moves to reach it. At pellet P the closest
+ghost is three steps away and the escape bound is \(L=-2\).
+A and B are teammates, and G denotes an opposing ghost.}
+\label{fig:escape}
+\end{figure}
+
+Among reachable pellets, the policy prefers shorter routes, food
+closer to home and targets away from the teammate's intended path.
+The return rule considers carried food, time left, reachable food
+and the score after banking. Banking takes priority if it can end the
+game. If there is no reachable food, the policy looks for a useful
+capsule or a route home. An attacker already on the home side can
+wait at a crossing with a better prospect of entry.
+
+\subsection{Defence and team roles}
+\label{sec:roles}
+
+For each legal move on the home side, the defender estimates the
+region an invader could reach before a guard. A cell belongs to this
+region when the invader's path reaches it strictly before the
+shortest guard arrival. The defender minimises the size and value of
+that region. The cost also accounts for accessible food and
+capsules, and for the invader's lead at its best exit. The exit
+term increases with the invader's carried food. When there is no
+invader, the defender positions near a likely crossing.
+
+The team usually assigns one defender and one attacker. Distance
+to the current threat is the main cost for selecting the defender.
+Carrying food and being scared add penalties. A role change
+requires a cost improvement of more than six to reduce switching
+between similarly placed agents. The attacker can help against an
+invader if it is close enough, carries little food and sees an
+urgent threat or has no safe food target. Close to the end of the
+game, the policy can send both agents to defend a lead or to
+attack when behind.
+
+A guard at the border can stall both teams. If the attacker has
+staged for 20 moves and there is no invader, the defender can
+approach another entry. In this role it is set to bank after three
+pellets. The counter tracks moves spent staging. A long approach
+to the border can otherwise trigger the second entry while the
+attacker is still travelling.
+
+\subsection{Selective rollouts and opponent modelling}
+\label{sec:rollout}
+
+The rollout extension first computes the base action. It considers
+alternatives when our Pacman is within six maze steps of an active
+ghost or our ghost is within six steps of an invader. For each
+legal first action it simulates later turns, using the base policy
+for our two agents. The branches retain separate copies of the team
+memory and advance in lockstep. Each continuation is evaluated at
+the same depth, or at its terminal state if the game ends earlier.
+
+The search considers up to 200 subsequent plies and checks a
+0.5-second wall-clock budget between plies. If a live branch has
+reached fewer than 20 plies when the budget expires, the agent
+retains the base action. The value of a simulated state is
+\begin{equation}
+U = S + \tfrac{1}{2}(C_{\mathrm{our}}-C_{\mathrm{opp}})
+       + 50\,\mathbf{1}_{\mathrm{terminal}}\operatorname{sgn}(S),
+\label{eq:utility}
+\end{equation}
+where \(S\) is the score from our perspective and \(C\) is total
+food carried by a team. The best simulated first action replaces
+the base action only when its estimated value exceeds the value of
+the base action by more than 1.5.
+
+Each opponent is represented either by the base policy playing on
+the opposing side or by a conditional-logit policy. The latter
+scores a legal action \(a\) with \(w_j^\top\phi(s,a)\), where the
+31 features include changes in distance to food, home, capsules and
+agents, conditioned on the mover's role and situation. The
+probability of an action is the softmax of these scores over legal
+moves. The code stores initial weights fitted offline. It updates
+a separate weight vector for each opponent when a move can be
+identified, using a stochastic gradient step of size 0.2.
+Each model's recent prediction score is exponentially discounted,
+with factor 0.9. The higher-scoring model supplies the
+opponent's moves in the next simulation.
+
+\section{Experimental protocol}
+\label{sec:protocol}
+
+\subsection{Comparison design}
+
+We use two types of evaluation. Round robins measure complete
+agents over a specified field. They preserve differences between
+implementations, including opponent information and compute
+budgets. Paired experiments hold the opponent and layout fixed and
+compare a policy change with its reference on the same side and
+game seed. The local harness runs the engine in its time-limited
+mode and records outcomes, failures and cumulative agent times.
+For time-bounded opponents we ran candidate and reference jobs
+together where possible. Identical configurations could produce
+different matches as machine load changed.
+
+Development screens combine fixed layouts and generated layouts.
+Confirmation tests use layout seeds left out of the corresponding
+screen. The opponents include the course baseline, greedy
+collection, double defence, earlier policy variants and external
+reference opponents such as L2. This gives separate checks against
+simple strategies and stronger opponents. Each comparison states
+the policy versions and range of opponents it covers.
+
+\subsection{Scoring and exclusions}
+\label{sec:metrics}
+
+A win is worth three points, a draw one and a loss zero. For
+complete pair \(i\), let \(d_i\) be the rollout points minus the
+base-policy points. The reported difference in points per game
+(PPG) is \(\bar d=n^{-1}\sum_i d_i\). We report the usual sample
+standard deviation of the within-pair differences divided by
+\(\sqrt n\) as a descriptive standard error (SE). Opponents and
+layouts are reused across pairs. The per-pair standard error
+summarises the observed schedule, and the number of distinct
+layouts limits inference to new maps.
+
+For the comparisons in Table~\ref{tab:rollout}, a pair is
+complete when both games were recorded without a crash or timeout.
+We also report a sensitivity check retaining recorded flagged games
+in the broad panel. Cumulative agent time is taken from the engine
+for each agent. For each match and compared team we take the larger
+of its two agent totals, then summarise that quantity across
+matches.
+
+\subsection{Evaluation panels}
+
+The local round robin contains 20 teams, six fixed layouts and
+28 generated layouts. Each team pairing plays each layout in both
+colours. That gives 12,920 games in the full round robin and
+1,292 games per team. The official preliminary test on
+25 November 2026 supplies a separate record for a pre-rollout
+build.
+
+We prepared ten neural-network opponents using a shared attention
+architecture and played them on six reserved layouts in both
+colours, then repeated the comparison on six further layouts. A second panel contains 37 other opponents in four
+groups, each tested on three unused layouts. The broader panel
+contains 48 opponents on three shared layouts in both colours.
+Its 576 games supply 288 scheduled pairs. The ten-opponent and
+37-opponent tests used development versions of the selective
+rollout; the broader test used the single-file rollout
+implementation. Table~\ref{tab:schedules} lists the layout ranges
+and retained pairs.
+
+\section{Results}
+\label{sec:results}
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Selective rollout against the base policy. Reported PPG
+and paired differences use complete pairs. Opponent panels have
+different composition and layout coverage. SE is the standard error
+of the individual pair differences on each schedule.}
+\label{tab:rollout}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Opponent panel & Opponents & Pairs & Base PPG & Rollout PPG
+& Difference \(\pm\) SE \\
+\midrule
+Prepared neural-network opponents & 10 & 120 & 2.050 & 2.433 & \(+0.383\pm0.133\) \\
+Same opponents, repeat on new layouts\(^{a}\) & 10 & 120 & 2.142 & 2.175 & \(+0.033\pm0.138\) \\
+Additional opponents in four groups & 37 & 212 & 2.632 & 2.712 & \(+0.080\pm0.068\) \\
+Broader opponent panel & 48 & 276 & 2.330 & 2.395 & \(+0.065\pm0.057\) \\
+\bottomrule
+\end{tabular}\\[2pt]
+{\footnotesize \(^{a}\)Rollout build with a start-order correction for the opponent history (Section~\ref{sec:discussion}); layouts RANDOM5901--5906.}
+\end{table*}
+
+\subsection{Base-policy changes}
+
+Simple risk-aware A* was a strong early comparator. In local games
+against L2, one of our defenders often followed the invader one or
+two cells behind while the invader continued to collect food. On
+loops, equal movement speeds let this gap persist. A different
+failure appeared on \texttt{officeCapture}, where an attacker
+carrying nine pellets waited near a guard for roughly 750 moves.
+These cases motivated the escape field, the interception objective
+and coordinated entry.
+
+A home-side route fix addressed a separate failure. When the
+shortest unconstrained route to a staging cell crossed the border,
+choosing steps by that distance could leave the agent at a local
+minimum. Restricting the distance calculation to the home subgraph
+removed that failure and yielded \(+0.043\) PPG (SE \(0.036\)) in
+the development comparison. Allowing a second entry during a
+standoff gained \(+0.130\) PPG (SE \(0.057\)) on held-out layouts.
+The initial counter included all empty attacking turns at home.
+Counting actual staging moves yielded \(+0.024\) PPG
+(SE \(0.009\)) in a 16,000-game confirmation batch.
+
+Two changes improved the balance between offence and defence.
+Delaying threats from a raiding opponent gained \(+0.088\) PPG
+(SE \(0.033\)) across development and held-out layouts.
+Removing the rule that automatically sent the attacker home when
+two opponents invaded gained \(+0.140\) PPG (SE \(0.032\)).
+The latter leaves the attacker free to raid when the opposing
+half is open while preserving assistance against a nearby or
+loaded invader. Restricting the delayed-reaction assumption to
+border standoffs gave a smaller gain of \(+0.025\) PPG
+(SE \(0.008\)) across two confirmation sets.
+
+The early base policy placed first among 20 teams with
+962 wins, 75 draws and 255 losses, or \(2.29\) PPG. It scored
+\(2.37\) on generated layouts and \(1.94\) on fixed layouts.
+Two A* builds exceeded \(2.0\) on the fixed layouts.
+In the official test the pre-rollout team placed eighth of
+49 by total points and sixth by points per game (2.42), with 75 wins,
+seven draws and 14 losses for 232 points.
+
+\subsection{Rollouts and generalisation}
+\label{sec:rollout-results}
+
+Following the base policy for all four agents in a simulation
+worked best against copies of that policy. The first time-bounded
+rollout gained \(1.29\) PPG (SE \(0.16\)) across 80 matched conditions
+with the base policy as the common opponent. Results against other agents
+varied, which motivated a second opponent model and restrictions on
+when to simulate.
+
+Adapting the learned opponent model during a match raised measured
+next-action accuracy from \(65.9\%\) for fixed weights to
+\(82.6\%\) under the same evaluation scoring rule. Yet a screen
+with the improved model showed a mean gain of \(0.004\) PPG
+(SE \(0.065\)) across 272 pairs. The useful unit of comparison
+was the game outcome. A model can predict many moves correctly
+and still choose a poor continuation in the few states where an
+incorrect prediction changes the first action.
+
+We tested the selective version on the schedules in
+Table~\ref{tab:rollout}. The first schedule against the prepared
+opponents produced the largest difference, but a repeat against the
+same opponents on six new layouts gave \(+0.033\) PPG (SE \(0.138\)).
+Taken together, the gain against these opponents is closer to
+0.1--0.2 PPG than to the first estimate. The estimate was also smaller
+on the 37-opponent panel and in the later broad test. In the 48-opponent
+panel, the rollout improved the outcome in 22 complete pairs, reduced it
+in 15, and produced the same points in 239. The observed mean difference
+was positive on each of its three layouts, ranging from \(0.033\)
+to \(0.096\) PPG. Twenty-three games were flagged, leaving 276 of
+the 288 scheduled pairs. Counting all recorded outcomes gave a
+similar mean difference of \(0.0625\) PPG.
+
+\subsection{Computation time}
+
+In the broad panel the median cumulative time for the slower agent
+on the compared team was \(0.51\) seconds per game for the base
+policy and \(23.29\) seconds for rollout. Their respective 95th
+percentiles were \(2.38\) and \(62.62\) seconds. The rollout's
+maximum was \(116.30\) seconds per game. The run recorded no engine
+time warnings across its 576 games. This measurement is aggregated
+over a match. The engine's one-second warning threshold applies
+to individual decisions and is evaluated separately.
+
+In one development screen, activating rollouts only near contact
+reduced the upper end of cumulative time while retaining a
+positive score difference against the fresh base reference.
+The budget clock starts before the base action is computed and is
+checked between simulated plies, so a decision can exceed 0.5 seconds
+only by the cost of the last ply across the live branches. A timing comparison on a different
+machine would need the same opponent schedule and parallel load
+for both variants.
+
+\subsection{Alternative policies and rejected changes}
+
+The strongest early A* build scored \(1.89\) PPG in the local
+round robin. The minimax, expectimax, local MDP, UCT and learned
+move variants are summarised in Table~\ref{tab:portfolio}. An
+instrumented expectimax run reached the search deadline in
+4,527 of 9,050 decisions. That observation and the L2 games
+show different failure modes. Search can run out of time, and
+a search that completes can still target a position that leaves
+the invader's escape open.
+
+We trained multilayer perceptrons, convolutional networks and
+attention models to imitate the base policy on up to 29,209 local
+games. The attention model trained on the full set matched
+\(90.7\%\) of validation moves and scored \(2.27\) PPG on the
+game panel. The best training-set size (20,000 games) reached \(2.53\) against
+a base-policy result of \(2.83\). A network value head also failed
+to provide a reliable override of the base action. The best
+threshold had a difference of \(+0.05\) PPG (SE \(0.21\)).
+Fine-tuning with proximal policy optimisation and an imitation
+term \citep{schulman2017} produced a brief gain that later
+checkpoints failed to retain. Policy-guided tree search reached
+\(2.68\) PPG versus \(2.83\) for the base policy on the broader
+panel used for that experiment.
+
+We also tested relaxing the escape bound late in scoreless
+matches. One variant cut draws from 18 to five in a set selected
+for frequent draws and gained \(0.14\) PPG there. Its advantage
+disappeared in a broader field. Later triggers continued to turn
+some draws into losses as well as wins. Banking as soon as the team's
+combined load would win a food race was neutral on twelve new layouts
+(\(+0.009\) PPG, SE \(0.026\)). Other examples of rejected changes are
+listed in Table~\ref{tab:rejected}.
+
+\section{Discussion and limitations}
+\label{sec:discussion}
+
+\paragraph{Planning the return.}
+The experiments linked several gains to choices made before the
+agent searched for its next move. A dedicated home-side graph
+resolved a routing failure caused by the path cost. Counting
+staging moves addressed a different failure where the defender
+left too early. These two changes were diagnosed in game traces
+and evaluated separately. Refining the estimate of when an
+opponent would return improved the score on the tested schedules,
+but also made the attack vulnerable to a raider that turned back
+early. The region objective on defence addresses the complementary
+problem of closing an invader's available routes through the maze.
+
+\paragraph{When simulation helps.}
+Direct comparisons against the base policy favour a rollout
+that predicts that policy accurately. Prediction becomes harder
+when several types of opponents play the same positions differently.
+The learned model improved one-step accuracy in the prediction
+evaluation, while the early simulation experiment was almost
+neutral in PPG. The selective build limits overrides to positions
+where an interaction is close enough for lookahead to be useful.
+Its largest measured gain, against the prepared neural-network
+panel, shrank when repeated on new layouts, and the gain was small on
+the broader mixed field.
+Similarly, action agreement during imitation remained a weak
+proxy for results against other opponents. By measuring both
+quantities the experiments can identify improvements in prediction
+that do not transfer to competitive play.
+
+\paragraph{Compute cost.}
+Two alternatives on a given turn can be compared at equal depth
+because branches advance together. The depth achieved still depends
+on how expensive the positions and the selected opponent policies
+are. This is a practical reason to retain the base action when the
+rollout is shallow. The cumulative engine times show the added
+work on the local schedule. In a separate environment, warning
+rates and decision times would depend on processor speed and load,
+especially near the per-action limit. The submitted implementation initialises
+its opponent history assuming that red moves first. The engine picks
+the starting team at random, so when blue starts the first observed
+opponent move is misattributed and one model update per game is
+affected. A correction was tested only together with other changes
+(the repeat row of Table~\ref{tab:rollout}) and was not adopted.
+
+\paragraph{Scope of the results.}
+The selected schedule covered 48 opponents but reused three
+mazes. Table~\ref{tab:by-layout} shows the variation on those maps,
+and more newly generated layouts would be needed to estimate
+how widely the rollout effect transfers. The complete-pair
+filter leaves the two versions evaluated under the same retained
+conditions. The all-recorded sensitivity result shows the size of
+the change when flagged games are included. The local round
+robin combines complete policies with different observation
+access and compute budgets. Its standings describe that field.
+The official test provides a separate measurement for an earlier
+build under its own opponent and layout schedule. All of our policy
+comparisons using the escape field are conditional on the
+full-state setting. Applying the same decision rules with noisy
+opponent positions would require a separate state-estimation and
+evaluation procedure.
+
+\balance
+\section{Conclusion}
+\label{sec:conclusion}
+
+The base policy coordinates collection under an escape constraint,
+defensive interception and role changes between the two agents.
+The experiments supported home-side routing, coordinated entry,
+a more selective defensive-help rule and a standoff-specific
+reaction model. Some promising changes to aggression and learned
+move selection failed in broader tests. Selective rollouts, the
+layer of the submitted agent, improved results on the tested
+schedules; the first, large estimate against the prepared opponents
+did not repeat on new layouts, and the increase in the wider field
+was small. Their computational cost and the limited layout
+coverage are central to interpreting the gain.
+
+\paragraph{Use of generative AI.}
+We used generative AI to assist with writing code. We designed the
+agent, selected and adapted the algorithms, and reviewed and
+tested the resulting implementation.
+\label{end:article-body}
+
+\begin{thebibliography}{9}
+
+\bibitem[Agarwal et al.(2021)Agarwal, Schwarzer, Castro, Courville, and Bellemare]{agarwal2021}
+Rishabh Agarwal, Max Schwarzer, Pablo Samuel Castro, Aaron C. Courville,
+and Marc G. Bellemare.
+\newblock Deep reinforcement learning at the edge of the statistical precipice.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 34,
+2021. \href{https://proceedings.neurips.cc/paper_files/paper/2021/hash/f514cec81cb148559cf475e7426eed5e-Abstract.html}{Proceedings}.
+
+\bibitem[Bertsekas et al.(1997)Bertsekas, Tsitsiklis, and Wu]{bertsekas1997}
+Dimitri P. Bertsekas, John N. Tsitsiklis, and Cynara Wu.
+\newblock Rollout algorithms for combinatorial optimization.
+\newblock \emph{Journal of Heuristics}, 3:245--262, 1997.
+\href{https://www.mit.edu/~jnt/Papers/J066-97-rollout.pdf}{Article}.
+
+\bibitem[DeNero and Klein(2010)]{denero2010}
+John DeNero and Dan Klein.
+\newblock Teaching introductory artificial intelligence with Pac-Man.
+\newblock In \emph{Symposium on Educational Advances in Artificial
+Intelligence}, 2010.
+\href{https://people.eecs.berkeley.edu/~denero/research/papers/EAAI_denero_pacman.pdf}{Paper}.
+
+\bibitem[Kocsis and Szepesvári(2006)]{kocsis2006}
+Levente Kocsis and Csaba Szepesvári.
+\newblock Bandit based Monte-Carlo planning.
+\newblock In \emph{Machine Learning: ECML 2006}, pages 282--293, 2006.
+\href{https://aima.cs.berkeley.edu/~russell/classes/cs294/s11/readings/Kocsis+Szepesvari:2006.pdf}{Paper}.
+
+\bibitem[Schulman et al.(2017)Schulman, Wolski, Dhariwal, Radford, and Klimov]{schulman2017}
+John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford, and Oleg Klimov.
+\newblock Proximal policy optimization algorithms.
+\newblock arXiv:1707.06347, 2017.
+\href{https://arxiv.org/abs/1707.06347}{Preprint}.
+
+\bibitem[Tesauro and Galperin(1996)]{tesauro1996}
+Gerald Tesauro and Gregory R. Galperin.
+\newblock On-line policy improvement using Monte-Carlo search.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 9,
+1996. \href{https://papers.neurips.cc/paper_files/paper/1996/hash/996009f2374006606f4c0b0fda878af1-Abstract.html}{Proceedings}.
+
+\end{thebibliography}
+
+\onecolumn
+\appendix
+
+\section{Paired schedules and additional measurements}
+
+\begin{table}[!ht]
+\centering
+\small
+\caption{Layout coverage and pair counts for the rollout comparisons.
+Both colours are represented. The 37-opponent schedule uses a
+different set of three layouts for each opponent group.}
+\label{tab:schedules}
+\begin{tabular}{@{}lp{0.44\linewidth}rr@{}}
+\toprule
+Opponent panel & Generated layout seeds & Scheduled pairs & Complete pairs \\
+\midrule
+10 prepared opponents & 5601--5606 & 120 & 120 \\
+10 prepared opponents, repeat & 5901--5906 & 120 & 120 \\
+37 additional opponents & 5611--5613, 5621--5623, 5631--5633, 7251--7253
+  & 222 & 212 \\
+48-opponent panel & 8001--8003 & 288 & 276 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!ht]
+\centering
+\small
+\caption{Observed rollout effects by layout in the 48-opponent panel.
+SE is computed from paired differences within the listed schedule.}
+\label{tab:by-layout}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Layout & Complete pairs & PPG difference & SE \\
+\midrule
+\texttt{RANDOM8001} & 92 & +0.033 & 0.079 \\
+\texttt{RANDOM8002} & 94 & +0.096 & 0.108 \\
+\texttt{RANDOM8003} & 90 & +0.067 & 0.109 \\
+\midrule
+Pooled & 276 & +0.065 & 0.057 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On the 137 complete pairs where the compared team was blue, the mean
+difference was \(+0.080\) PPG (SE \(0.091\)). On the 139 pairs where
+it was red, it was \(+0.050\) (SE \(0.071\)). The layout rows and the
+colour split summarise the same matches.
+
+\begin{table}[!ht]
+\centering
+\small
+\caption{Cumulative seconds per match for the slower agent on each
+compared team in the 276 complete pairs of the 48-opponent panel.}
+\label{tab:time}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Policy & Median & 95th percentile & Maximum \\
+\midrule
+Base policy & 0.51 & 2.38 & 3.01 \\
+Selective rollout & 23.29 & 62.62 & 116.30 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Implementation settings and reproduction}
+
+\begin{table}[!ht]
+\centering
+\small
+\caption{Parameters of the evaluated policies that most directly affect
+the mechanisms discussed in Sections~\ref{sec:policy} and~\ref{sec:results}.}
+\label{tab:params}
+\begin{tabular}{@{}p{0.40\linewidth}p{0.55\linewidth}@{}}
+\toprule
+Mechanism & Setting \\
+\midrule
+Escape-time slack & Zero in the base policy \\
+Ordinary banking triggers & 20 pellets, or three pellets when at most two maze steps from home \\
+Delay for raiding opponents & Add 99 moves to the return threat estimate \\
+Reaction delay after a standoff & Enabled after 15 staging moves, capped at ten moves \\
+Coordinated entry & Enabled after 20 staging moves with no intruder, with banking at three pellets in the paired role \\
+Defender reassignment & Cost improvement strictly larger than six \\
+Rollout trigger & Relevant opponent within six maze steps \\
+Rollout horizon and decision budget & At most 200 subsequent plies and a 0.5-second budget checked between plies \\
+Rollout override & At least 20 simulated plies while branches remain live, with a value increase strictly above 1.5 \\
+Opponent model update & Per-agent step size 0.2 and prediction-score discount 0.9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The runtime agent uses Python 3.8, the course engine and the Python
+standard library. The repository README documents installation with
+the engine revision pinned by the submodule. From
+\texttt{pacman-contest/src/contest}, a time-limited match on a
+generated layout can be run with
+\begin{verbatim}
+python capture.py -r baseline_team -b ../../../my_team.py -q -c -l RANDOM7
+\end{verbatim}
+Swap the red and blue arguments for the other side. A fixed layout
+such as \texttt{defaultCapture} exposes a different maze geometry.
+The local batch harness in \texttt{experiments/tools} records the game
+seed, score, engine events and cumulative times. Reproducing the
+prepared-opponent panel also requires the local opponent files.
+
+
+\clearpage
+\section{Earlier policies and rejected changes}
+
+\begin{table}[!ht]
+\centering
+\small
+\caption{Selected agents in the 20-team local round robin.
+Each reported team played 1,292 games. Fixed and generated layouts
+contribute to the combined standings.}
+\label{tab:portfolio}
+\begin{tabular}{@{}p{0.31\linewidth}p{0.40\linewidth}rr@{}}
+\toprule
+Policy & Method & Rank & PPG \\
+\midrule
+Earlier PacLab base policy & Escape field and coordinated roles & 1 & 2.29 \\
+A* with exact observations & Risk costs and pursuit check & 4 & 1.89 \\
+A* pursuit variant & Risk costs and pursuit check with its original observation model & 5 & 1.88 \\
+Linear Q-learning & Weighted action features trained in games & 8 & 1.60 \\
+Small imitation network & Supervised action scoring & 9 & 1.57 \\
+Local MDP & Value iteration with a reachable frontier goal & 10 & 1.55 \\
+Expectimax & Local search with probabilistic opponent moves & 11 & 1.55 \\
+Route-guided UCT & Tree search biased towards a planned route & 12 & 1.50 \\
+Tactical UCT & Local tree search without the route guide & 13 & 1.49 \\
+Hybrid search & Context-dependent search selection & 14 & 1.40 \\
+Minimax & Alpha-beta search over local replies & 15 & 1.37 \\
+Hybrid with particle filter & Search selection with sampled opponent beliefs & 17 & 1.24 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!ht]
+\centering
+\small
+\caption{Examples of policy changes rejected in development.
+Each row refers to its own comparison and reference.}
+\label{tab:rejected}
+\begin{tabular}{@{}p{0.29\linewidth}p{0.66\linewidth}@{}}
+\toprule
+Change & Evidence \\
+\midrule
+Extra escape slack & In an early screen the more aggressive setting
+increased deaths from about 0.2 to 2.5 per game and reduced returned
+food. \\
+Always send both guards to hunt & Focusing both guards on one
+invader let the other invader eat more, and the test lost points
+against the reference strategy. \\
+Local alpha-beta defence & Three search radii were below the
+reference win rate in the rerun. \\
+Reduce guard depth & The wider confirmation was close to neutral
+(\(+0.003\) PPG, SE \(0.024\)), after the best initial screen
+looked favourable. \\
+Wait at home while scared & Ambush variants helped some capsule-heavy
+matchups. The gains were offset by lost offence against other
+opponents. \\
+Attack late at 0--0 & Some triggers cut draws in the selected
+draw-prone set. Wider tests gave up wins and the variants were
+rejected. \\
+Bank for a food race & Banking when the team's combined load wins was
+neutral (\(+0.009\) PPG, SE \(0.026\)); also banking when the opponent
+was four pellets from winning lost \(0.047\) PPG (SE \(0.029\)). \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}
